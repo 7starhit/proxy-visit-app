@@ -1,0 +1,301 @@
+/*
+Single-file example: Proxy Visit App (server + client)
+
+How to run:
+1. Save this file as server.js
+2. npm init -y
+3. npm install express axios https-proxy-agent body-parser express-rate-limit
+4. node server.js
+5. Open http://localhost:3000
+
+Security & legal: This tool executes requests on behalf of users through arbitrary proxies. Do NOT use it for illegal activity, scraping sites that disallow it, bypassing paywalls, or evading law enforcement. Run only in a controlled environment. Add authentication, logging, quota and strict input validation before using in production.
+
+What it does:
+- Lets a user add proxies in the form host:port[:username:password]
+- Stores proxies in-memory (demo only)
+- Lets user paste a URL and request the server to fetch that URL through a selected proxy
+- Rotates (or uses chosen) proxy and sets a (random or user chosen) User-Agent header
+- Displays fetched HTML in an iframe via srcdoc
+
+Limitations:
+- In-memory proxy list - not persistent
+- No user accounts / auth
+- The server returns raw HTML; script execution in iframe is subject to browser CSP and cross-origin rules
+- Dangerous: open redirects, malicious content in fetched pages, injected scripts; sanitize or sandbox before production use
+*/
+
+const express = require('express');
+const bodyParser = require('body-parser');
+const axios = require('axios');
+const { HttpsProxyAgent } = require('https-proxy-agent');
+const rateLimit = require('express-rate-limit');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(bodyParser.json({ limit: '1mb' }));
+app.use(bodyParser.urlencoded({ extended: false }));
+
+// Basic rate limiting
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 30, // max requests per IP per window
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use('/api/', apiLimiter);
+
+// In-memory proxy storage (demo)
+// Format: { id: number, raw: 'host:port[:user:pass]', lastUsed: timestamp }
+let proxies = [];
+let idCounter = 1;
+
+// Small list of user-agents (extend as needed)
+const USER_AGENTS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 13_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Safari/605.1.15',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
+];
+
+function pickRandomUserAgent() {
+  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+}
+
+function parseProxy(raw) {
+  // Accepts: host:port or host:port:user:pass
+  const parts = raw.split(':');
+  if (parts.length < 2) return null;
+  const host = parts[0];
+  const port = parts[1];
+  if (!host || !port) return null;
+  let auth = null;
+  if (parts.length >= 4) {
+    // username:password may contain ':' - join the rest
+    const user = parts[2];
+    const pass = parts.slice(3).join(':');
+    auth = `${encodeURIComponent(user)}:${encodeURIComponent(pass)}`;
+  }
+  const scheme = 'http'; // assume http proxy (works for many)
+  const proxyUrl = auth ? `${scheme}://${auth}@${host}:${port}` : `${scheme}://${host}:${port}`;
+  return proxyUrl;
+}
+
+app.get('/', (req, res) => {
+  res.send(INDEX_HTML);
+});
+
+// API: add proxy
+app.post('/api/proxies', (req, res) => {
+  const { proxy } = req.body;
+  if (!proxy || typeof proxy !== 'string') return res.status(400).json({ error: 'proxy required' });
+  const parsed = parseProxy(proxy.trim());
+  if (!parsed) return res.status(400).json({ error: 'invalid proxy format' });
+  const entry = { id: idCounter++, raw: proxy.trim(), proxyUrl: parsed, lastUsed: null };
+  proxies.push(entry);
+  res.json({ ok: true, entry });
+});
+
+app.get('/api/proxies', (req, res) => {
+  res.json({ proxies });
+});
+
+app.delete('/api/proxies/:id', (req, res) => {
+  const id = Number(req.params.id);
+  proxies = proxies.filter(p => p.id !== id);
+  res.json({ ok: true });
+});
+
+// Core endpoint: fetch the requested URL through given proxy (or selected behavior)
+app.post('/api/visit', async (req, res) => {
+  try {
+    const { url, proxyId, randomUA } = req.body;
+    if (!url || typeof url !== 'string') return res.status(400).json({ error: 'url required' });
+
+    // Basic URL validation
+    let target;
+    try {
+      target = new URL(url);
+    } catch (e) {
+      return res.status(400).json({ error: 'invalid url' });
+    }
+
+    // Choose proxy
+    let proxyEntry = null;
+    if (proxyId) {
+      proxyEntry = proxies.find(p => p.id === Number(proxyId));
+      if (!proxyEntry) return res.status(400).json({ error: 'proxy not found' });
+    } else {
+      // pick a random proxy from the list
+      if (proxies.length === 0) return res.status(400).json({ error: 'no proxies available' });
+      const idx = Math.floor(Math.random() * proxies.length);
+      proxyEntry = proxies[idx];
+    }
+
+    // Update lastUsed
+    proxyEntry.lastUsed = Date.now();
+
+    // Build agent
+    const proxyUrl = proxyEntry.proxyUrl; // already includes auth if provided
+    const agent = new HttpsProxyAgent(proxyUrl);
+
+    // User-Agent
+    const ua = randomUA ? pickRandomUserAgent() : (req.body.userAgent || pickRandomUserAgent());
+
+    // Fetch with axios
+    const response = await axios({
+      url: target.href,
+      method: 'GET',
+      responseType: 'text',
+      timeout: 20000,
+      httpAgent: agent,
+      httpsAgent: agent,
+      headers: {
+        'User-Agent': ua,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+      maxRedirects: 5,
+      validateStatus: null, // we'll forward the status
+    });
+
+    // Return the body and a few metadata fields
+    res.json({
+      status: response.status,
+      headers: response.headers,
+      body: response.data,
+      usedProxy: proxyEntry.raw,
+      usedUserAgent: ua,
+    });
+  } catch (err) {
+    console.error('visit error', err && err.message);
+    res.status(500).json({ error: 'fetch failed', detail: err.message });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Proxy Visit App running on http://localhost:${PORT}`);
+});
+
+
+// ---------- Simple single-file client (INDEX_HTML) ----------
+const INDEX_HTML = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Proxy Visit Demo</title>
+<style>
+  body{font-family:Inter, system-ui, Arial; padding:18px;}
+  label{display:block;margin-top:8px}
+  input, textarea, select, button{padding:8px;margin-top:4px;width:100%;box-sizing:border-box}
+  .row{display:flex;gap:8px}
+  .col{flex:1}
+  .proxies{margin-top:12px}
+  iframe{width:100%;height:60vh;border:1px solid #ccc;margin-top:12px}
+  .meta{font-size:13px;color:#444;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>Proxy Visit Demo</h2>
+<p>Paste a proxy in the form <code>host:port</code> or <code>host:port:username:password</code>, add to list, then paste a URL and visit it through the selected proxy.</p>
+
+<div>
+  <label>New proxy (host:port[:user:pass])</label>
+  <div class="row">
+    <input id="newProxy" placeholder="1.2.3.4:8080 or 1.2.3.4:8080:user:pass" />
+    <button id="addProxyBtn">Add</button>
+  </div>
+  <div class="proxies">
+    <label>Proxies</label>
+    <select id="proxyList" size="5" style="height:120px"></select>
+    <div class="row" style="margin-top:8px">
+      <button id="removeProxyBtn">Remove selected</button>
+      <button id="refreshProxiesBtn">Refresh</button>
+    </div>
+  </div>
+
+  <label>URL to visit</label>
+  <input id="targetUrl" placeholder="https://example.com" />
+  <label><input type="checkbox" id="randomUa" checked /> Use random User-Agent</label>
+  <div class="row" style="margin-top:8px">
+    <button id="visitBtn">Visit via selected proxy</button>
+    <button id="visitRandomBtn">Visit via random proxy</button>
+  </div>
+
+  <div class="meta" id="meta"></div>
+
+  <iframe id="resultFrame" sandbox="allow-same-origin allow-scripts"></iframe>
+</div>
+
+<script>
+async function api(path, opts){
+  const r = await fetch(path, opts);
+  return r.ok ? r.json() : r.json().then(x=>{throw x});
+}
+
+async function refreshProxies(){
+  try{
+    const data = await api('/api/proxies');
+    const sel = document.getElementById('proxyList');
+    sel.innerHTML = '';
+    data.proxies.forEach(p=>{
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.text = p.raw + (p.lastUsed?(' (last:'+new Date(p.lastUsed).toLocaleString()+')'):'');
+      sel.appendChild(o);
+    });
+  }catch(e){alert('failed to load proxies')}
+}
+
+document.getElementById('addProxyBtn').addEventListener('click', async ()=>{
+  const val = document.getElementById('newProxy').value.trim();
+  if(!val) return alert('enter proxy');
+  try{
+    await api('/api/proxies', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({proxy:val})});
+    document.getElementById('newProxy').value='';
+    await refreshProxies();
+  }catch(e){alert('add failed: '+(e.error||e.message||JSON.stringify(e)))}
+});
+
+document.getElementById('refreshProxiesBtn').addEventListener('click', refreshProxies);
+
+document.getElementById('removeProxyBtn').addEventListener('click', async ()=>{
+  const sel = document.getElementById('proxyList');
+  const id = sel.value;
+  if(!id) return alert('select proxy');
+  await fetch('/api/proxies/'+id, { method:'DELETE' });
+  await refreshProxies();
+});
+
+async function doVisit(useRandomProxy){
+  const url = document.getElementById('targetUrl').value.trim();
+  if(!url) return alert('enter url');
+  const randomUa = document.getElementById('randomUa').checked;
+  const payload = { url, randomUA: randomUa };
+  if(!useRandomProxy){
+    const sel = document.getElementById('proxyList');
+    if(!sel.value) return alert('select proxy or use random proxy');
+    payload.proxyId = Number(sel.value);
+  }
+  try{
+    document.getElementById('meta').innerText = 'Fetching...';
+    const r = await api('/api/visit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    document.getElementById('meta').innerText = `Status: ${r.status}  — Proxy: ${r.usedProxy} — UA: ${r.usedUserAgent}`;
+    // display body in iframe using srcdoc
+    const iframe = document.getElementById('resultFrame');
+    iframe.srcdoc = r.body;
+  }catch(e){
+    console.error(e);
+    alert('visit failed: '+(e.error||e.detail||e.message||JSON.stringify(e)));
+    document.getElementById('meta').innerText = 'Error: '+(e.error||e.detail||e.message||JSON.stringify(e));
+  }
+}
+
+document.getElementById('visitBtn').addEventListener('click', ()=>doVisit(false));
+document.getElementById('visitRandomBtn').addEventListener('click', ()=>doVisit(true));
+
+refreshProxies();
+</script>
+</body>
+</html>
+`;
